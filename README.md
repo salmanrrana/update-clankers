@@ -25,6 +25,10 @@ python3 skills/update-clankers/scripts/update-clankers.py
 
 # Update only Codex
 python3 skills/update-clankers/scripts/update-clankers.py --agent codex
+
+# Explicitly use public npm if your configured proxy cannot serve these packages
+# (only where permitted; leaves .npmrc unchanged)
+python3 skills/update-clankers/scripts/update-clankers.py --agent codex --agent pi --npm-registry https://registry.npmjs.org
 ```
 
 On Windows, use `py -3` or a Python 3.10+ `python` instead of `python3`. The Bash entry point remains available:
@@ -45,6 +49,8 @@ When running from another directory, use the script's **absolute path**.
 | Native Claude, Copilot, Cursor Agent, OpenCode, Pi | Run the CLI's built-in update command and check its version afterward |
 | Recent standalone Codex | Confirm `update` is an actual subcommand, then use Codex's installer-aware updater |
 | Unknown older Codex, unsupported managers or mismatched global roots | Fail with a blocker rather than guessing or installing a second copy |
+
+npm uses your configured registry by default. If a corporate/private proxy returns `E404` for these public packages, `--npm-registry URL` explicitly overrides the registry for both the version lookup and installation, including the agent package's scope. It does not edit `.npmrc`, retry against another registry automatically, or affect pnpm, Bun, Homebrew, or native updaters. Only use it when your network policy permits the selected registry. Keep credentials in npm's normal auth configuration, not the URL; update commands are logged.
 
 Package updates target `latest` (normally stable), not a preserved prerelease channel. Pi's installed package name is preserved, including the old `@mariozechner` name; this is not a package migration. Pi extensions are not updated.
 

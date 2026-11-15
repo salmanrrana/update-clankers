@@ -108,6 +108,48 @@ class Installations(unittest.TestCase):
         self.assertIn("updated: 1.0.0 -> 2.0.0", result.stdout)
         self.assertEqual(self.calls.read_text(), "npm install -g @openai/codex@2.0.0\n")
 
+    def test_npm_registry_override_reaches_lookup_and_install(self):
+        registry = "https://registry.npmjs.org"
+        for agent, package in (("codex", "@openai/codex"),
+                               ("pi", "@earendil-works/pi-coding-agent")):
+            with self.subTest(agent=agent):
+                path, _ = self.package(agent=agent, package=package)
+                manager_script = self.bin / ("npm.py" if os.name == "nt" else "npm")
+                body = manager_script.read_text()
+                # A registry override must reach BOTH commands, including the scope.
+                # Without it, reproduce a corporate proxy rejecting the package.
+                body = body.replace(
+                    "elif args[0] in ('view', 'info'): print(json.dumps('2.0.0'))",
+                    "elif args[0] in ('view', 'info', 'install') and not "
+                    f"{{'--registry={registry}', '--{package.split('/')[0]}:registry={registry}'}}.issubset(args):\n"
+                    "    raise SystemExit('E404 Not Found - corporate npm proxy')\n"
+                    "elif args[0] in ('view', 'info'): print(json.dumps('2.0.0'))")
+                manager_script.write_text(body)
+                failed = self.invoke("--agent", agent)
+                self.assertEqual(failed.returncode, 1, failed.stdout)
+                self.assertIn("E404", failed.stdout)
+                self.assertIn("--npm-registry", failed.stdout)
+                self.assertFalse(self.calls.exists())
+                result = self.invoke("--agent", agent, "--npm-registry", registry)
+                self.assert_ok(result)
+                self.assertIn("updated: 1.0.0 -> 2.0.0", result.stdout)
+                self.assertIn(package + "@2.0.0", self.calls.read_text())
+                self.calls.unlink()
+                path.unlink()
+
+    def test_npm_registry_override_is_visible_in_dry_run(self):
+        self.package()
+        result = self.invoke("--dry-run", "--agent", "codex", "--npm-registry", "https://registry.npmjs.org")
+        self.assert_ok(result)
+        self.assertIn("--registry=https://registry.npmjs.org", result.stdout)
+        self.assertIn("--@openai:registry=https://registry.npmjs.org", result.stdout)
+        self.assertFalse(self.calls.exists())
+
+    def test_npm_registry_override_does_not_change_other_installers(self):
+        self.package(manager="bun")
+        self.assert_ok(self.invoke("--agent", "codex", "--npm-registry", "https://registry.npmjs.org"))
+        self.assertEqual(self.calls.read_text(), "bun add -g @openai/codex@2.0.0\n")
+
     def test_npm_success_that_leaves_old_codex_is_failure(self):
         self.package(noop=True)
         result = self.invoke("--agent", "codex")

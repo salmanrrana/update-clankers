@@ -51,6 +51,7 @@ class Plan:
     command: list[str]
     before: str
     expected: str | None = None
+    registry_options: tuple[str, ...] = ()
 
 
 def executable(name: str) -> Path | None:
@@ -212,13 +213,21 @@ def brew_plan(agent: str, path: Path, before: str) -> Plan | None:
     return None
 
 
-def plan(agent: str) -> Plan | None:
+def plan(agent: str, npm_registry: str | None = None) -> Plan | None:
     path = executable(agent)
     if not path:
         return None
     before = version(path)
     managed = brew_plan(agent, path, before) or package_plan(agent, path, before)
     if managed:
+        if managed.method == "npm" and npm_registry:
+            package = managed.command[-1]
+            managed.registry_options = (f"--registry={npm_registry}",)
+            if package.startswith("@"):
+                # A scope-specific .npmrc registry wins over the default registry.
+                scope = package.split("/", 1)[0]
+                managed.registry_options += (f"--{scope}:registry={npm_registry}",)
+            managed.command[-1:-1] = managed.registry_options
         return managed
     resolved = str(path.resolve()).replace("\\", "/")
     shim = ""
@@ -245,7 +254,7 @@ def update(item: Plan, timeout: float, log: Path) -> str:
         if item.method in ("npm", "pnpm", "bun"):
             package = item.command[-1]
             query = "info" if item.method == "bun" else "view"
-            latest = json.loads(run([item.command[0], query, package, "version", "--json"]))
+            latest = json.loads(run([item.command[0], query, package, "version", "--json", *item.registry_options]))
             if not isinstance(latest, str) or not VERSION.fullmatch(latest):
                 raise UpdateError(f"invalid latest version for {package}: {latest!r}")
             item.expected = latest
@@ -262,6 +271,11 @@ def update(item: Plan, timeout: float, log: Path) -> str:
             return f"updated: {item.before} -> {after}"
         return f"checked: {after} (version unchanged)"
     except (UpdateError, OSError, ValueError) as error:
+        if item.method == "npm" and not item.registry_options and "E404" in str(error):
+            error = UpdateError(
+                f"{error}\nThe configured npm registry could not serve this package. "
+                "If permitted, retry with --npm-registry https://registry.npmjs.org "
+                "(lookup and install only; .npmrc is unchanged).")
         output.append(str(error))
         raise UpdateError(str(error)) from error
     finally:
@@ -272,6 +286,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true", help="inspect and print plans; do not update")
     parser.add_argument("--agent", choices=AGENTS, action="append", help="limit to an agent (repeatable)")
+    parser.add_argument("--npm-registry", metavar="URL",
+                        help="explicit registry for npm lookups and installs; does not change .npmrc or other installers")
     parser.add_argument("--timeout", type=float, default=600, help="seconds allowed per update command (default: 600)")
     args = parser.parse_args()
     if not math.isfinite(args.timeout) or args.timeout <= 0:
@@ -283,7 +299,7 @@ def main() -> int:
     failed = False
     for agent in dict.fromkeys(args.agent or AGENTS):
         try:
-            item = plan(agent)
+            item = plan(agent, args.npm_registry)
             if not item:
                 print(f"{agent:12} skipped (not on PATH)", flush=True)
                 continue
