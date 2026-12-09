@@ -46,6 +46,9 @@ When running from another directory, use the script's **absolute path**.
 | npm, including nvm prefixes | Match the active executable to the global package; install and verify the registry's exact `latest` version |
 | pnpm / Bun | Match the global package's executable or shim; install and verify the registry's exact `latest` version. Multi-package pnpm 11 groups are refused to avoid removing other CLIs |
 | Homebrew cask / formula | Resolve symlinks into Caskroom / Cellar and use that Homebrew installation |
+| Arch / Omarchy pacman package | Detected before npm/native updaters (Omarchy disables their self-update). Checked with `checkupdates`, no root; a newer build or a failed check is reported as **action needed** with `omarchy-update` / `sudo pacman -Syu` |
+| apt/dpkg or dnf/rpm package | Reported as **action needed**: left to the system package manager |
+| Omarchy account dispatchers | `~/.local/state/omarchy/agent-accounts/bin` wrappers are skipped so the real CLI behind them is targeted |
 | Native Claude, Copilot, Cursor Agent, OpenCode, Pi | Run the CLI's built-in update command and check its version afterward |
 | Recent standalone Codex | Confirm `update` is an actual subcommand, then use Codex's installer-aware updater |
 | Unknown older Codex, unsupported managers or mismatched global roots | Fail with a blocker rather than guessing or installing a second copy |
@@ -61,7 +64,7 @@ Only the **first executable on the current process's absolute PATH** is updated.
 - Updates run sequentially, avoiding conflicts in shared package managers.
 - Absent agents are skipped; permissions are never elevated automatically.
 - Commands run outside the project directory, with stdin closed and a ten-minute update timeout (`--timeout` to change it).
-- Failed updates do not prevent attempts for the remaining agents; any failure produces exit code `1`.
+- Failed updates do not prevent attempts for the remaining agents; any failure produces exit code `1`; when nothing failed but a step needs you (such as a root-owned system package), the exit code is `3`.
 - Every successful update is followed by an active-CLI version check. An unchanged version is reported as **checked**, not an unsupported “already latest” claim.
 - Per-update logs are retained at the printed temporary path. Dry runs do not create update logs.
 

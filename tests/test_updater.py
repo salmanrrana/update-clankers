@@ -369,3 +369,89 @@ class Installations(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def pacman(self, owned, listing="", check_exit=2, checker=True):
+        self.command("pacman", (
+            "import sys\n"
+            f"owned = {{str(p): name for p, name in {owned!r}.items()}}\n"
+            "if sys.argv[1] == '-Qqo' and sys.argv[2] in owned: print(owned[sys.argv[2]])\n"
+            "else: print('error: No package owns ' + sys.argv[-1], file=sys.stderr); sys.exit(1)\n"
+        ))
+        if checker:
+            self.command("checkupdates", (
+                "import sys\n"
+                f"print({listing!r}, end='')\n"
+                f"sys.exit({check_exit})\n"
+            ))
+
+    def test_omarchy_account_dispatcher_targets_the_real_cli(self):
+        real = self.native()
+        dispatchers = self.home / ".local/state/omarchy/agent-accounts/bin"
+        dispatchers.mkdir(parents=True)
+        name = "codex.cmd" if os.name == "nt" else "codex"
+        dispatcher = dispatchers / name
+        dispatcher.write_text("exit 1\n")
+        dispatcher.chmod(0o755)
+        self.env["PATH"] = os.pathsep.join([str(dispatchers), str(self.bin)])
+        result = self.invoke("--agent", "codex")
+        self.assert_ok(result)
+        self.assertIn("updated: 1.0.0 -> 2.0.0", result.stdout)
+        self.assertEqual(self.calls.read_text(), "native update\n")
+        self.assertTrue(real.is_file())
+
+    def test_pacman_package_is_never_updated_natively(self):
+        path = self.native("opencode")
+        self.pacman({path: "opencode"})
+        result = self.invoke("--agent", "opencode")
+        self.assert_ok(result)
+        self.assertIn("checked: 1.0.0 (pacman package opencode is current in the repos)", result.stdout)
+        self.assertFalse(self.calls.exists())
+
+    def test_pacman_update_available_needs_user_action(self):
+        path = self.native("codex")
+        self.pacman({path: "openai-codex"}, listing="openai-codex 1.0.0-1 -> 2.0.0-1\nother 1-1 -> 2-1\n", check_exit=0)
+        result = self.invoke("--agent", "codex", "--agent", "pi")
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("ACTION NEEDED: pacman package openai-codex 1.0.0-1 -> 2.0.0-1 is available", result.stdout)
+        self.assertIn("sudo pacman -Syu", result.stdout)
+        self.assertFalse(self.calls.exists())
+
+    def test_omarchy_update_is_suggested_when_present(self):
+        path = self.native("codex")
+        self.pacman({path: "openai-codex"}, listing="openai-codex 1.0.0-1 -> 2.0.0-1\n", check_exit=0)
+        self.command("omarchy-update", "raise SystemExit(9)\n")
+        result = self.invoke("--agent", "codex")
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("update with: omarchy-update", result.stdout)
+
+    def test_pacman_check_failure_or_missing_checker_is_reported_not_guessed(self):
+        path = self.native("codex")
+        self.pacman({path: "openai-codex"}, listing="==> ERROR: Cannot fetch updates\n", check_exit=1)
+        result = self.invoke("--agent", "codex")
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("checkupdates could not sync", result.stdout)
+        (self.bin / ("checkupdates.cmd" if os.name == "nt" else "checkupdates")).unlink()
+        result = self.invoke("--agent", "codex")
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("checkupdates (pacman-contrib) is unavailable", result.stdout)
+        self.assertFalse(self.calls.exists())
+
+    def test_pacman_ownership_wins_over_npm_metadata(self):
+        path, _ = self.package()
+        self.pacman({path: "openai-codex"})
+        result = self.invoke("--agent", "codex")
+        self.assert_ok(result)
+        self.assertIn("pacman package openai-codex", result.stdout)
+        self.assertFalse(self.calls.exists())
+
+    def test_dpkg_owned_agent_is_left_to_the_system_manager(self):
+        path = self.native("codex")
+        self.command("dpkg-query", (
+            "import sys\n"
+            f"if sys.argv[1:] == ['-S', {str(path)!r}]: print('codex:amd64: ' + sys.argv[2])\n"
+            "else: sys.exit(1)\n"
+        ))
+        result = self.invoke("--agent", "codex")
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("owned by the apt/dpkg package codex", result.stdout)
+        self.assertFalse(self.calls.exists())

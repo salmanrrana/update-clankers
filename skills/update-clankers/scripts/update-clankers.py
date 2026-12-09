@@ -36,11 +36,19 @@ BREW_PACKAGES = {
     "codex": ("codex",),
     "pi": ("pi-coding-agent",),
 }
+# Omarchy's per-account dispatchers (`exec omarchy-agent-account-exec codex "$@"`)
+# select a subscription account and then run the next same-named CLI on PATH.
+# Target that real CLI, exactly as the dispatcher itself does.
+DISPATCHER_DIRS = ("omarchy/agent-accounts/bin",)
 VERSION = re.compile(r"(?<![\w.])v?(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)(?!\w|\.\d)")
 
 
 class UpdateError(Exception):
     pass
+
+
+class ActionRequired(UpdateError):
+    """The CLI is fine to leave as is but needs a step this runner must not take (e.g. root)."""
 
 
 @dataclass
@@ -64,6 +72,8 @@ def executable(name: str) -> Path | None:
     for directory in os.get_exec_path():
         if not os.path.isabs(directory):
             continue
+        if Path(directory).as_posix().rstrip("/").endswith(DISPATCHER_DIRS):
+            continue
         for suffix in suffixes:
             candidate = Path(directory) / (name + suffix)
             if candidate.is_file() and os.access(candidate, os.X_OK):
@@ -71,7 +81,8 @@ def executable(name: str) -> Path | None:
     return None
 
 
-def run(command: list[str], timeout: float = 30, include_stderr: bool = False) -> str:
+def run(command: list[str], timeout: float = 30, include_stderr: bool = False,
+        ok_codes: tuple[int, ...] = (0,)) -> str:
     """No stdin/prompts; stop the entire updater tree on timeout or interruption."""
     with tempfile.TemporaryDirectory(prefix="clankers-command-") as cwd:
         kwargs = {"start_new_session": True} if os.name != "nt" else {}
@@ -94,7 +105,7 @@ def run(command: list[str], timeout: float = 30, include_stderr: bool = False) -
                 if isinstance(error, KeyboardInterrupt):
                     raise
                 raise UpdateError(f"command interrupted or timed out after {timeout:g}s: {command}")
-    if process.returncode:
+    if process.returncode not in ok_codes:
         raise UpdateError(f"exit {process.returncode}: {command}\n{output.strip()}\n{errors.strip()}")
     return (output + (errors if include_stderr else "")).strip()
 
@@ -213,12 +224,56 @@ def brew_plan(agent: str, path: Path, before: str) -> Plan | None:
     return None
 
 
+def system_owner(path: Path) -> tuple[str, str] | None:
+    """Return (manager, package) when a distro package manager owns the executable."""
+    candidates = list(dict.fromkeys([path, path.resolve()]))
+    queries = (("pacman", ("-Qqo",)), ("dpkg-query", ("-S",)), ("rpm", ("-qf", "--qf", "%{NAME}\\n")))
+    for manager, args in queries:
+        tool = executable(manager)
+        if not tool:
+            continue
+        for candidate in candidates:
+            try:
+                output = run([str(tool), *args, str(candidate)])
+            except UpdateError:
+                continue
+            line = output.splitlines()[0].strip() if output else ""
+            if manager == "dpkg-query":
+                line = line.split(":", 1)[0]  # "pkg:arch: /usr/bin/x" or "pkg: /usr/bin/x"
+            if line:
+                return manager, line
+    return None
+
+
+def system_plan(agent: str, path: Path, before: str) -> Plan | None:
+    owner = system_owner(path)
+    if not owner:
+        return None
+    manager, package = owner
+    if manager == "pacman":
+        # checkupdates syncs a private database copy without root, so we can
+        # report whether the repos have something newer without touching the system.
+        checker = executable("checkupdates")
+        command = [str(checker), "--nocolor"] if checker else []
+        return Plan(agent, path, f"pacman package {package}", command, before, expected=package)
+    tool = {"dpkg-query": "apt/dpkg", "rpm": "dnf/rpm"}[manager]
+    raise ActionRequired(f"{path} is owned by the {tool} package {package}; "
+                         "update it with the system package manager (needs root)")
+
+
+def system_update_hint() -> str:
+    # Omarchy wraps the pacman upgrade with snapshots and migrations.
+    return "omarchy-update" if executable("omarchy-update") else "sudo pacman -Syu"
+
+
 def plan(agent: str, npm_registry: str | None = None) -> Plan | None:
     path = executable(agent)
     if not path:
         return None
     before = version(path)
-    managed = brew_plan(agent, path, before) or package_plan(agent, path, before)
+    # Distro packages come before npm: AUR packages put pacman-owned files under
+    # /usr/lib/node_modules, and a native or npm update would fight the package.
+    managed = brew_plan(agent, path, before) or system_plan(agent, path, before) or package_plan(agent, path, before)
     if managed:
         if managed.method == "npm" and npm_registry:
             package = managed.command[-1]
@@ -246,9 +301,33 @@ def plan(agent: str, npm_registry: str | None = None) -> Plan | None:
     return Plan(agent, path, "native updater", [str(path), *AGENTS[agent]], before)
 
 
+def pacman_check(item: Plan, timeout: float, output: list[str]) -> str:
+    package = item.expected
+    hint = f"update with: {system_update_hint()} (needs root; this runner never uses sudo)"
+    if not item.command:
+        raise ActionRequired(f"managed by pacman package {package}; checkupdates (pacman-contrib) "
+                             f"is unavailable to look for a newer build; {hint}")
+    output.append("$ " + subprocess.list2cmdline(item.command))
+    try:
+        # checkupdates: 0 = updates listed, 2 = none, anything else = error.
+        listing = run(item.command, timeout, ok_codes=(0, 2))
+    except UpdateError as error:
+        output.append(str(error))
+        raise ActionRequired(f"managed by pacman package {package}; checkupdates could not sync the "
+                             f"repositories (a repo key or mirror problem?); {hint}") from error
+    output.append(listing)
+    for line in listing.splitlines():
+        fields = line.split()
+        if len(fields) >= 4 and fields[0] == package and fields[2] == "->":
+            raise ActionRequired(f"pacman package {package} {fields[1]} -> {fields[3]} is available; {hint}")
+    return f"checked: {item.before} (pacman package {package} is current in the repos)"
+
+
 def update(item: Plan, timeout: float, log: Path) -> str:
     output = []
     try:
+        if item.method.startswith("pacman package"):
+            return pacman_check(item, timeout, output)
         # Pin the registry's current latest and verify the active CLI reaches it.
         # This also catches prefix overrides that update an inactive copy.
         if item.method in ("npm", "pnpm", "bun"):
@@ -270,6 +349,9 @@ def update(item: Plan, timeout: float, log: Path) -> str:
         if after != item.before:
             return f"updated: {item.before} -> {after}"
         return f"checked: {after} (version unchanged)"
+    except ActionRequired as error:
+        output.append(str(error))
+        raise
     except (UpdateError, OSError, ValueError) as error:
         if item.method == "npm" and not item.registry_options and "E404" in str(error):
             error = UpdateError(
@@ -297,6 +379,7 @@ def main() -> int:
     print(f"Update Clankers - {platform.system()} - {'DRY RUN' if args.dry_run else 'UPDATE'}", flush=True)
     logs = None if args.dry_run else Path(tempfile.mkdtemp(prefix="update-clankers-"))
     failed = False
+    pending = False
     for agent in dict.fromkeys(args.agent or AGENTS):
         try:
             item = plan(agent, args.npm_registry)
@@ -305,17 +388,26 @@ def main() -> int:
                 continue
             if logs is None:
                 print(f"{agent:12} {item.before} | {item.path} -> {item.path.resolve()}", flush=True)
-                print(f"{'':12} {item.method}: {subprocess.list2cmdline(item.command)}", flush=True)
+                if item.method.startswith("pacman package"):
+                    check = subprocess.list2cmdline(item.command) if item.command else "(checkupdates unavailable)"
+                    print(f"{'':12} {item.method}: check {check}; update with {system_update_hint()}", flush=True)
+                else:
+                    print(f"{'':12} {item.method}: {subprocess.list2cmdline(item.command)}", flush=True)
             else:
-                print(f"{agent:12} updating via {item.method}...", flush=True)
+                verb = "checking" if item.method.startswith("pacman package") else "updating via"
+                print(f"{agent:12} {verb} {item.method}...", flush=True)
                 result = update(item, args.timeout, logs / f"{agent}.log")
                 print(f"{agent:12} {result}", flush=True)
+        except ActionRequired as error:
+            pending = True
+            print(f"{agent:12} ACTION NEEDED: {error}", flush=True)
         except (UpdateError, OSError, ValueError) as error:
             failed = True
             print(f"{agent:12} FAILED: {error}", flush=True)
     if logs is not None:
         print(f"Logs: {logs}")
-    return int(failed)
+    # 1 = an update failed; 3 = nothing broke, but a step needs the user (e.g. root).
+    return 1 if failed else 3 if pending else 0
 
 
 if __name__ == "__main__":
